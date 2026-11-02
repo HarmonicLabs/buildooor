@@ -6,8 +6,8 @@ import { Tx, Value, TxOut, TxRedeemerTag, ScriptType, UTxO, VKeyWitness, Script,
 import { CborString, Cbor, CborArray, CanBeCborString, CborPositiveRational, CborMap, CborUInt } from "@harmoniclabs/cbor";
 import { blake2b_256 } from "@harmoniclabs/crypto";
 import { Data, dataToCborObj, DataConstr, dataToCbor, DataI } from "@harmoniclabs/plutus-data";
-import { Machine, ExBudget, CEKConst, CEKValue, CEKValueObj, CEKError } from "@harmoniclabs/plutus-machine";
-import { UPLCTerm, UPLCDecoder, Application, UPLCConst, ErrorUPLC, parseUPLC, ConstTyTag } from "@harmoniclabs/uplc";
+import { Machine, ExBudget, CEKConst, CEKValue, CEKValueObj, CEKError, ScriptFailure, UPLCSourceMap, formatCodeFrame, formatFailureStack, formatSourceLocation, locateFailure, parseSourceMap } from "@harmoniclabs/plutus-machine";
+import { UPLCTerm, UPLCDecoder, Application, UPLCConst, ErrorUPLC, parseUPLC, ConstTyTag, UPLCProgram } from "@harmoniclabs/uplc";
 import { POSIXToSlot, getTxInfos, slotToPOSIX } from "../toOnChain";
 import { ITxBuildArgs, ITxBuildOptions, ITxBuildInput, ITxBuildSyncOptions, txBuildOutToTxOut, normalizeITxBuildArgs, NormalizedITxBuildInput, NormalizedITxBuildArgs } from "../txBuild";
 import { CanBeUInteger, forceBigUInt, canBeUInteger, unsafeForceUInt } from "../utils/ints";
@@ -31,12 +31,20 @@ type ScriptLike = {
 
 // const scriptCache: { [x: string]: UPLCTerm } = {};
 
-function getScriptLikeUplc( scriptLike: ScriptLike ): UPLCTerm
+function getScriptLikeProgram( scriptLike: ScriptLike ): UPLCProgram
 {
     return UPLCDecoder.parse(
         scriptLike.bytes,
         "flat"
-    ).body;
+    );
+}
+
+/** whether an evaluation result is an error (any copy of plutus-machine) */
+function isEvaluationError( result: CEKValueObj ): boolean
+{
+    if( result instanceof CEKError || result instanceof ErrorUPLC ) return true;
+    const keys = Object.keys( result );
+    return keys.includes( "msg" ) && keys.includes( "addInfos" );
 }
 
 /**
@@ -56,6 +64,13 @@ export interface TxBuilderOptions {
      * margin is always paid for.
      */
     exUnitsMargin?: number
+    /**
+     * Source maps of the scripts this builder runs (a Pebble project's `out/out.flat.map`,
+     * as JSON text or parsed). When a script fails, the error and the `onScriptInvalid` /
+     * `onScriptResult` callbacks say where it failed in the source. A map matches its script
+     * with or without parameters applied; scripts without a map fail as before.
+     */
+    sourceMaps?: ( UPLCSourceMap | string | object )[]
 }
 
 function normalizeMargin( m: number | undefined ): number
@@ -96,20 +111,26 @@ export class TxBuilder
     }
 
     private cek: Machine;
+    /** the machine's cost model, for evaluating a failed script again (`locateScriptFailure`) */
+    private costModel: ConstructorParameters<typeof Machine>[0];
     private pp: ValidatedTxBuilderProtocolParams;
-    
+    private sourceMaps: UPLCSourceMap[];
+
     constructor(
         protocolParamters?: Readonly<TxBuilderProtocolParams>,
         genesisInfos?: GenesisInfos,
         options?: TxBuilderOptions
     )
     {
+        // parsed once: an invalid map fails here, not in the middle of a build
+        this.sourceMaps = ( options?.sourceMaps ?? [] ).map( m => parseSourceMap( m ) );
         defineReadOnlyProperty(
             this,
             "options",
             Object.freeze({
                 feeMargin: normalizeMargin( options?.feeMargin ),
-                exUnitsMargin: normalizeMargin( options?.exUnitsMargin )
+                exUnitsMargin: normalizeMargin( options?.exUnitsMargin ),
+                sourceMaps: Object.freeze( this.sourceMaps.slice() ) as UPLCSourceMap[]
             })
         );
 
@@ -153,7 +174,66 @@ export class TxBuilder
             isCostModelsV1( costmdls.PlutusScriptV1 ) ? costmdls.PlutusScriptV1 :
             defaultV3Costs;
 
+        this.costModel = { ...costs };
         this.cek = new Machine({ ...costs }, pp.maxTxExecutionUnits );
+    }
+
+    /**
+     * Adds the source map of a script (see the `sourceMaps` option): failures of that script
+     * then say where they failed in its source.
+     */
+    addSourceMap( map: UPLCSourceMap | string | object ): void
+    {
+        this.sourceMaps.push( parseSourceMap( map ) );
+    }
+
+    /**
+     * Evaluates `program` applied to `args`. When it fails and a source map describes it,
+     * `failure` says where (see `locateScriptFailure`); without source maps nothing is added.
+     */
+    private evalScript( cek: Machine, program: UPLCProgram, args: Data[] ): {
+        result: CEKValueObj;
+        budgetSpent: ExBudget;
+        logs: string[];
+        failure?: ScriptFailure;
+        sourceMap?: UPLCSourceMap;
+    }
+    {
+        let term: UPLCTerm = program.body;
+        for( const arg of args ) term = new Application( term, UPLCConst.data( arg ) );
+
+        const budgetBefore = this.sourceMaps.length > 0 ? cek.remainingBudget.clone() : undefined;
+        const evaluated = cek.eval( term );
+        if( budgetBefore === undefined || !isEvaluationError( evaluated.result ) ) return evaluated;
+
+        const located = this.locateScriptFailure( term, program, budgetBefore );
+        return located === undefined ? evaluated : { ...evaluated, ...located };
+    }
+
+    /**
+     * Where the failed evaluation of `term` (the script with its arguments applied) failed in
+     * the source: the first source map that describes the script; `undefined` if none does.
+     * The script runs again on another machine, with the same cost model and the budget that
+     * was left for it, so this builder's machine is left as it was.
+     */
+    private locateScriptFailure( term: UPLCTerm, program: UPLCProgram, budget: ExBudget ): { failure: ScriptFailure, sourceMap: UPLCSourceMap } | undefined
+    {
+        for( const sourceMap of this.sourceMaps )
+        {
+            try {
+                const failure = locateFailure({
+                    term,
+                    map: sourceMap,
+                    version: program.version,
+                    costModel: this.costModel,
+                    budget
+                });
+                if( failure !== undefined ) return { failure, sourceMap };
+            }
+            // locating is a courtesy: it never replaces the script's own error
+            catch {}
+        }
+        return undefined;
     }
 
     /**
@@ -592,21 +672,11 @@ export class TxBuilder
                         script.type === ScriptType.NativeScript
                     );
 
-                    const { result, budgetSpent, logs } = cek.eval(
-                        isV2OrLess ? 
-                        new Application(
-                            new Application(
-                                getScriptLikeUplc( script ),
-                                UPLCConst.data( rdmrData )
-                            ),
-                            UPLCConst.data(
-                                ctxData
-                            )
-                        ) :
-                        new Application(
-                            getScriptLikeUplc( script ),
-                            UPLCConst.data( ctxData )
-                        )
+                    const callArgs = isV2OrLess ? [ rdmrData, ctxData ] : [ ctxData ];
+                    const { result, budgetSpent, logs, failure, sourceMap } = this.evalScript(
+                        cek,
+                        getScriptLikeProgram( script ),
+                        callArgs
                     );
 
                     _isScriptValid = onEvaluationResult(
@@ -616,16 +686,15 @@ export class TxBuilder
                         result,
                         budgetSpent,
                         logs,
-                        isV2OrLess ? [
-                            rdmrData,
-                            ctxData
-                        ] : [ ctxData ],
+                        callArgs,
                         rdmrs,
                         script.hash.toString(),
                         tx,
                         onScriptResult,
                         onScriptInvalid,
-                        this.options.exUnitsMargin
+                        this.options.exUnitsMargin,
+                        failure,
+                        sourceMap
                     );
                 }
 
@@ -662,24 +731,11 @@ export class TxBuilder
                         txInfosV3
                     );
 
-                    const { result, budgetSpent, logs } = cek.eval(
-                        isV2OrLess ?
-                        new Application(
-                            new Application(
-                                new Application(
-                                    getScriptLikeUplc( script ),
-                                    UPLCConst.data( datum! )
-                                ),
-                                UPLCConst.data( rdmrData )
-                            ),
-                            UPLCConst.data(
-                                ctxData
-                            )
-                        ) :
-                        new Application(
-                            getScriptLikeUplc( script ),
-                            UPLCConst.data( ctxData )
-                        )
+                    const callArgs = isV2OrLess ? [ datum!, rdmrData, ctxData ] : [ ctxData ];
+                    const { result, budgetSpent, logs, failure, sourceMap } = this.evalScript(
+                        cek,
+                        getScriptLikeProgram( script ),
+                        callArgs
                     );
 
                     _isScriptValid = onEvaluationResult(
@@ -689,17 +745,15 @@ export class TxBuilder
                         result,
                         budgetSpent,
                         logs,
-                        isV2OrLess ? [
-                            datum!,
-                            rdmrData,
-                            ctxData
-                        ] : [ ctxData ],
+                        callArgs,
                         rdmrs,
                         script.hash.toString(),
                         tx,
                         onScriptResult,
                         onScriptInvalid,
-                        this.options.exUnitsMargin
+                        this.options.exUnitsMargin,
+                        failure,
+                        sourceMap
                     );
                 }
                 else if( tag === TxRedeemerTag.Mint )       onlyRedeemerArg( mintScriptsToExec )
@@ -784,6 +838,8 @@ export class TxBuilder
         logs: string[];
         rdmr: TxRedeemer;
         isV2OrLess: boolean;
+        /** where a failed script failed in its source, when a source map describes it */
+        failure?: ScriptFailure;
     }[]
     {
         const txBody = tx.body;
@@ -799,11 +855,14 @@ export class TxBuilder
             logs: string[];
             rdmr: TxRedeemer;
             isV2OrLess: boolean;
+            failure?: ScriptFailure;
         }[] = [];
 
         const cek: Machine = (this as any).cek;
         if( !(cek instanceof Machine) )
         throw new Error( "protocol params are missing the script evaluation costs" );
+        // the whole transaction's budget, not what the last build left of it
+        this.resetMachine();
 
         let executionUnitPrices = this.protocolParamters.executionUnitPrices;
         executionUnitPrices = Array.isArray( executionUnitPrices ) ? executionUnitPrices : [
@@ -858,27 +917,16 @@ export class TxBuilder
                     script.type === ScriptType.NativeScript
                 );
 
+                const { sourceMap, ...evaluated } = this.evalScript(
+                    cek,
+                    parseUPLC( script.bytes ),
+                    isV2OrLess ? [ rdmrData, ctxData ] : [ ctxData ]
+                );
                 evalResults.push({
-                    ...cek.eval(
-                        isV2OrLess ? 
-                        new Application(
-                            new Application(
-                                parseUPLC( script.bytes ).body,
-                                UPLCConst.data( rdmrData )
-                            ),
-                            UPLCConst.data(
-                                ctxData
-                            )
-                        ) :
-                        new Application(
-                            parseUPLC( script.bytes ).body,
-                            UPLCConst.data( ctxData )
-                        )
-                    ),
+                    ...evaluated,
                     rdmr,
                     isV2OrLess,
-                }
-                );
+                });
             }
 
             if( tag === TxRedeemerTag.Spend )
@@ -923,26 +971,13 @@ export class TxBuilder
                     txInfosV3
                 );
 
+                const { sourceMap, ...evaluated } = this.evalScript(
+                    cek,
+                    parseUPLC( script.bytes ),
+                    isV2OrLess ? [ datum!, rdmrData, ctxData ] : [ ctxData ]
+                );
                 evalResults.push({
-                    ...cek.eval(
-                        isV2OrLess ?
-                        new Application(
-                            new Application(
-                                new Application(
-                                    parseUPLC( script.bytes ).body,
-                                    UPLCConst.data( datum! )
-                                ),
-                                UPLCConst.data( rdmrData )
-                            ),
-                            UPLCConst.data(
-                                ctxData
-                            )
-                        ) :
-                        new Application(
-                            parseUPLC( script.bytes ).body,
-                            UPLCConst.data( ctxData )
-                        )
-                    ),
+                    ...evaluated,
                     rdmr,
                     isV2OrLess
                 });
@@ -1986,9 +2021,13 @@ function onEvaluationResult(
     rdmrs: TxRedeemer[],
     scritHashStr: string,
     tx: Tx,
-    onScriptResult: ((rdmr: TxRedeemer, result: CEKValueObj, exBudget: ExBudget, logs: string[], callArgs: Data[], scriptHash: string, tx: Tx ) => void) | undefined,
-    onScriptInvalid: ((rdmr: TxRedeemer, logs: string[], callArgs: Data[], tx: Tx ) => void) | undefined,
-    exUnitsMargin: number = 1
+    onScriptResult: ((rdmr: TxRedeemer, result: CEKValueObj, exBudget: ExBudget, logs: string[], callArgs: Data[], scriptHash: string, tx: Tx, failure?: ScriptFailure ) => void) | undefined,
+    onScriptInvalid: ((rdmr: TxRedeemer, logs: string[], callArgs: Data[], tx: Tx, failure?: ScriptFailure ) => void) | undefined,
+    exUnitsMargin: number = 1,
+    /** where the script failed in its source, when a source map describes it */
+    failure?: ScriptFailure,
+    /** the map that located `failure` (for the failing line, if it holds the sources) */
+    sourceMap?: UPLCSourceMap
 ): boolean
 {
     let _isScriptValid = true;
@@ -2000,7 +2039,8 @@ function onEvaluationResult(
         logs.slice(),
         callArgs.map( d => d.clone() ),
         scritHashStr,
-        tx
+        tx,
+        failure
     );
 
     if(
@@ -2013,7 +2053,7 @@ function onEvaluationResult(
     {
         if( typeof onScriptInvalid === "function" )
         {
-            onScriptInvalid( rdmr.clone(), logs.slice(), callArgs.map( d => d.clone() ), tx );
+            onScriptInvalid( rdmr.clone(), logs.slice(), callArgs.map( d => d.clone() ), tx, failure );
             // _isScriptValid = false;
         }
         else
@@ -2042,8 +2082,10 @@ function onEvaluationResult(
                 );
             } catch {}
             throw new Error(
-                `script '${scritHashStr}' consumed with ${txRedeemerTagToString(rdmr.tag)} redemer ` +
-                `and index '${rdmr.index.toString()}'\n\n` +
+                `script '${scritHashStr}' consumed with ${txRedeemerTagToString(rdmr.tag)} redeemer ` +
+                `and index '${rdmr.index.toString()}'\n` +
+                ( failure !== undefined ? scriptFailureLines( failure, sourceMap ) : "" ) +
+                `\n` +
                 `called with data arguments:\n${callArgsStr}\n\n` +
                 `failed with \n`+
                 `error message: ${errorMsg}\n`+ 
@@ -2182,4 +2224,21 @@ export function splitStringByByteLength(input: string, maxByteLength: number = 6
     }
 
     return chunks;
+}
+
+/**
+ * `failed at <file>:<line>:<column>`, the failing line when the map holds the sources, and the
+ * open calls, one per line
+ */
+function scriptFailureLines( failure: ScriptFailure, sourceMap: UPLCSourceMap | undefined ): string
+{
+    const lines: string[] = [];
+    if( failure.location !== undefined )
+    {
+        lines.push( `failed at ${formatSourceLocation( failure.location )}` );
+        const frame = sourceMap !== undefined ? formatCodeFrame( failure.location, sourceMap ) : undefined;
+        if( frame !== undefined ) lines.push( ...frame.map( l => "    " + l ) );
+    }
+    lines.push( ...formatFailureStack( failure ).map( l => "    " + l ) );
+    return lines.map( l => l + "\n" ).join( "" );
 }

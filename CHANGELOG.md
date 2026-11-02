@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.0
+
+### Source maps
+- New `TxBuilder` option `sourceMaps` and method `addSourceMap`: when a script fails, the thrown
+  error says where it failed in its source (`failed at <file>:<line>:<column>`, the failing line
+  when the map holds the sources, and the open function calls). Maps are those written by Pebble
+  0.6.0 (`out/out.flat.map`), in `@harmoniclabs/plutus-machine`'s format; a map matches its script
+  with or without applied parameters. See `docs/SOURCE_MAPS.md`.
+- `onScriptInvalid` and `onScriptResult` get the location as a new last argument, and
+  `validatePhaseTwoVerbose` results a `failure` field (`undefined` without a matching map).
+- A failed script with a matching map is evaluated again on a separate machine; nothing changes
+  for scripts that succeed or builders without maps.
+
+### Fixes
+- `validatePhaseTwoVerbose` resets the machine first: it evaluated with whatever budget and
+  logs the previous build had left.
+- The script failure message spells "redeemer".
+
+### Dependencies
+- `@harmoniclabs/plutus-machine` ^3.1.0.
+
 ## 0.2.10
 
 Fixes found by three projects (Gravity, Mandala, Gerolamo) that were running patched builds of 0.2.9.

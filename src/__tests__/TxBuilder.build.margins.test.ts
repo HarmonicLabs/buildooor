@@ -37,10 +37,10 @@ describe("TxBuilder options: fee and execution-unit margins", () => {
 
     test("no options: same as before, options default to 1", () => {
         const b = new TxBuilder( defaultProtocolParameters, defaultMainnetGenesisInfos );
-        expect( b.options ).toEqual({ feeMargin: 1, exUnitsMargin: 1 });
+        expect( b.options ).toEqual({ feeMargin: 1, exUnitsMargin: 1, sourceMaps: [] });
         // invalid values are ignored
         const c = new TxBuilder( defaultProtocolParameters, defaultMainnetGenesisInfos, { feeMargin: 0.5, exUnitsMargin: NaN } );
-        expect( c.options ).toEqual({ feeMargin: 1, exUnitsMargin: 1 });
+        expect( c.options ).toEqual({ feeMargin: 1, exUnitsMargin: 1, sourceMaps: [] });
     });
 
     test("exUnitsMargin scales the declared units and the fee pays for them", () => {
