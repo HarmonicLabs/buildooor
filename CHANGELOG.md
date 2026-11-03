@@ -13,6 +13,13 @@
 - A failed script with a matching map is evaluated again on a separate machine; nothing changes
   for scripts that succeed or builders without maps.
 
+### Saved failed evaluations
+- New `TxBuilder` option `saveFailedEvaluations`: every script that fails is saved (to a
+  directory, as `<purpose>-<index>-<script hash>.json`, or given to a function), and the error
+  names the file. `pebble debug --eval <file>` (and the VS Code debugger) replays it statement
+  by statement with the variables' values. The format is `@harmoniclabs/plutus-machine`'s saved
+  evaluation. See `docs/SOURCE_MAPS.md`.
+
 ### Fixes
 - `validatePhaseTwoVerbose` resets the machine first: it evaluated with whatever budget and
   logs the previous build had left.

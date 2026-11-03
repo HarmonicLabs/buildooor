@@ -58,6 +58,41 @@ txBuilder.buildSync( args, {
 `onScriptResult` receives it as its last argument for failed scripts, and each result of
 `validatePhaseTwoVerbose` has a `failure` field.
 
+## Saving failed evaluations, to debug them
+
+With `saveFailedEvaluations`, every script that fails is saved, so a debugger can run it again,
+statement by statement, forwards and backwards:
+
+```ts
+const txBuilder = new TxBuilder( protocolParameters, genesisInfos, {
+    sourceMaps: [ readFileSync( "out/out.flat.map", "utf8" ) ],
+    saveFailedEvaluations: "./failed",   // a directory (Node.js), or a function given each one
+});
+```
+
+The thrown error names the file:
+
+```text
+script '470f…' consumed with Spend redeemer and index '0'
+failed at src/index.pebble:50:13
+    at TwoPartyEscrow (src/index.pebble:50:13)
+evaluation saved to ./failed/spend-0-470f22571c405a0a.json (replay it: pebble debug --eval ./failed/spend-0-470f22571c405a0a.json)
+```
+
+Files are named `<purpose>-<redeemer index>-<script hash, 16 digits>.json`, so running the same
+failing build again replaces them. Each holds the script as the transaction carries it, its
+arguments, the cost model and the budget (`@harmoniclabs/plutus-machine`'s saved evaluation
+format), and the location when a map matched. From the Pebble project the script comes from:
+
+```sh
+pebble debug --eval ./failed/spend-0-470f22571c405a0a.json
+```
+
+prints the evaluation statement by statement, with the variables' values; in VS Code, a `pebble`
+launch configuration with `"evaluation"` steps through it. A function instead of a directory
+receives each evaluation as JSON (`SavedEvaluationJson`), for browsers or custom storage.
+Saving never changes the build: the error is thrown as before.
+
 ## Cost
 
 Nothing when a script succeeds, and nothing without source maps. A failing script with a

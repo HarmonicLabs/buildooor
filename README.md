@@ -40,4 +40,7 @@ failed at src/index.pebble:42:9
     at refund (src/index.pebble:42:9)
 ```
 
+Add `saveFailedEvaluations: "./failed"` and each failing script is also saved, for
+`pebble debug --eval <file>` to step through it with the variables' values.
+
 See [docs/SOURCE_MAPS.md](./docs/SOURCE_MAPS.md).

@@ -6,7 +6,7 @@ import { Tx, Value, TxOut, TxRedeemerTag, ScriptType, UTxO, VKeyWitness, Script,
 import { CborString, Cbor, CborArray, CanBeCborString, CborPositiveRational, CborMap, CborUInt } from "@harmoniclabs/cbor";
 import { blake2b_256 } from "@harmoniclabs/crypto";
 import { Data, dataToCborObj, DataConstr, dataToCbor, DataI } from "@harmoniclabs/plutus-data";
-import { Machine, ExBudget, CEKConst, CEKValue, CEKValueObj, CEKError, ScriptFailure, UPLCSourceMap, formatCodeFrame, formatFailureStack, formatSourceLocation, locateFailure, parseSourceMap } from "@harmoniclabs/plutus-machine";
+import { Machine, ExBudget, CEKConst, CEKValue, CEKValueObj, CEKError, ScriptFailure, UPLCSourceMap, formatCodeFrame, formatFailureStack, formatSourceLocation, locateFailure, parseSourceMap, SavedEvaluationJson, savedEvaluationToJson } from "@harmoniclabs/plutus-machine";
 import { UPLCTerm, UPLCDecoder, Application, UPLCConst, ErrorUPLC, parseUPLC, ConstTyTag, UPLCProgram } from "@harmoniclabs/uplc";
 import { POSIXToSlot, getTxInfos, slotToPOSIX } from "../toOnChain";
 import { ITxBuildArgs, ITxBuildOptions, ITxBuildInput, ITxBuildSyncOptions, txBuildOutToTxOut, normalizeITxBuildArgs, NormalizedITxBuildInput, NormalizedITxBuildArgs } from "../txBuild";
@@ -71,6 +71,20 @@ export interface TxBuilderOptions {
      * with or without parameters applied; scripts without a map fail as before.
      */
     sourceMaps?: ( UPLCSourceMap | string | object )[]
+    /**
+     * Saves every script evaluation that fails, so a debugger can run it again
+     * (`pebble debug --eval <file>`): a directory to write `<purpose>-<index>-<script hash>.json`
+     * files to (Node.js only), or a function given each evaluation. The thrown error names the
+     * file. Saving never changes the build's outcome.
+     */
+    saveFailedEvaluations?: string | ( ( evaluation: SavedEvaluationJson ) => void )
+}
+
+/** what `evalScript` knows about the evaluation it runs */
+interface ScriptEvaluationInfo {
+    purpose: string;
+    index: number;
+    scriptHash: string;
 }
 
 function normalizeMargin( m: number | undefined ): number
@@ -130,7 +144,8 @@ export class TxBuilder
             Object.freeze({
                 feeMargin: normalizeMargin( options?.feeMargin ),
                 exUnitsMargin: normalizeMargin( options?.exUnitsMargin ),
-                sourceMaps: Object.freeze( this.sourceMaps.slice() ) as UPLCSourceMap[]
+                sourceMaps: Object.freeze( this.sourceMaps.slice() ) as UPLCSourceMap[],
+                saveFailedEvaluations: options?.saveFailedEvaluations as any
             })
         );
 
@@ -190,24 +205,85 @@ export class TxBuilder
     /**
      * Evaluates `program` applied to `args`. When it fails and a source map describes it,
      * `failure` says where (see `locateScriptFailure`); without source maps nothing is added.
+     * A failure is saved when `saveFailedEvaluations` says so (`savedTo`).
      */
-    private evalScript( cek: Machine, program: UPLCProgram, args: Data[] ): {
+    private evalScript( cek: Machine, program: UPLCProgram, args: Data[], info?: ScriptEvaluationInfo ): {
         result: CEKValueObj;
         budgetSpent: ExBudget;
         logs: string[];
         failure?: ScriptFailure;
         sourceMap?: UPLCSourceMap;
+        savedTo?: string;
     }
     {
         let term: UPLCTerm = program.body;
         for( const arg of args ) term = new Application( term, UPLCConst.data( arg ) );
 
-        const budgetBefore = this.sourceMaps.length > 0 ? cek.remainingBudget.clone() : undefined;
+        const save = this.options.saveFailedEvaluations;
+        const budgetBefore = this.sourceMaps.length > 0 || save !== undefined ? cek.remainingBudget.clone() : undefined;
         const evaluated = cek.eval( term );
         if( budgetBefore === undefined || !isEvaluationError( evaluated.result ) ) return evaluated;
 
-        const located = this.locateScriptFailure( term, program, budgetBefore );
-        return located === undefined ? evaluated : { ...evaluated, ...located };
+        const located = this.sourceMaps.length > 0 ? this.locateScriptFailure( term, program, budgetBefore ) : undefined;
+        const savedTo = save === undefined ? undefined : this.saveFailedEvaluation(
+            save,
+            program,
+            args,
+            budgetBefore,
+            info,
+            ( evaluated.result as any )?.msg,
+            located?.failure
+        );
+        return {
+            ...evaluated,
+            ...( located ?? {} ),
+            ...( savedTo !== undefined ? { savedTo } : {} )
+        };
+    }
+
+    /**
+     * Saves a failed evaluation (see `saveFailedEvaluations`); returns the file written, if any.
+     * Saving is a courtesy: it never replaces the script's own error.
+     */
+    private saveFailedEvaluation(
+        save: string | ( ( evaluation: SavedEvaluationJson ) => void ),
+        program: UPLCProgram,
+        args: Data[],
+        budget: ExBudget,
+        info: ScriptEvaluationInfo | undefined,
+        error: string | undefined,
+        failure: ScriptFailure | undefined
+    ): string | undefined
+    {
+        try {
+            const json = savedEvaluationToJson({
+                program,
+                args,
+                budget,
+                costModel: this.costModel,
+                ...( info ?? {} ),
+                ...( typeof error === "string" ? { error } : {} ),
+                ...( failure?.location !== undefined ? { location: failure.location } : {} ),
+            });
+            if( typeof save === "function" )
+            {
+                save( json );
+                return undefined;
+            }
+            const fs = nodeFs();
+            if( fs === undefined ) return undefined;
+            const dir = save.replace( /[\\/]+$/, "" );
+            const name = info === undefined
+                ? "evaluation.json"
+                : `${info.purpose}-${info.index}-${info.scriptHash.slice( 0, 16 )}.json`;
+            fs.mkdirSync( dir, { recursive: true } );
+            const file = dir + "/" + name;
+            fs.writeFileSync( file, JSON.stringify( json, undefined, 2 ) );
+            return file;
+        }
+        catch {
+            return undefined;
+        }
     }
 
     /**
@@ -673,10 +749,11 @@ export class TxBuilder
                     );
 
                     const callArgs = isV2OrLess ? [ rdmrData, ctxData ] : [ ctxData ];
-                    const { result, budgetSpent, logs, failure, sourceMap } = this.evalScript(
+                    const { result, budgetSpent, logs, failure, sourceMap, savedTo } = this.evalScript(
                         cek,
                         getScriptLikeProgram( script ),
-                        callArgs
+                        callArgs,
+                        evaluationInfo( rdmr, script.hash.toString() )
                     );
 
                     _isScriptValid = onEvaluationResult(
@@ -694,7 +771,8 @@ export class TxBuilder
                         onScriptInvalid,
                         this.options.exUnitsMargin,
                         failure,
-                        sourceMap
+                        sourceMap,
+                        savedTo
                     );
                 }
 
@@ -732,10 +810,11 @@ export class TxBuilder
                     );
 
                     const callArgs = isV2OrLess ? [ datum!, rdmrData, ctxData ] : [ ctxData ];
-                    const { result, budgetSpent, logs, failure, sourceMap } = this.evalScript(
+                    const { result, budgetSpent, logs, failure, sourceMap, savedTo } = this.evalScript(
                         cek,
                         getScriptLikeProgram( script ),
-                        callArgs
+                        callArgs,
+                        evaluationInfo( rdmr, script.hash.toString() )
                     );
 
                     _isScriptValid = onEvaluationResult(
@@ -753,7 +832,8 @@ export class TxBuilder
                         onScriptInvalid,
                         this.options.exUnitsMargin,
                         failure,
-                        sourceMap
+                        sourceMap,
+                        savedTo
                     );
                 }
                 else if( tag === TxRedeemerTag.Mint )       onlyRedeemerArg( mintScriptsToExec )
@@ -920,7 +1000,8 @@ export class TxBuilder
                 const { sourceMap, ...evaluated } = this.evalScript(
                     cek,
                     parseUPLC( script.bytes ),
-                    isV2OrLess ? [ rdmrData, ctxData ] : [ ctxData ]
+                    isV2OrLess ? [ rdmrData, ctxData ] : [ ctxData ],
+                    evaluationInfo( rdmr, script.hash.toString() )
                 );
                 evalResults.push({
                     ...evaluated,
@@ -974,7 +1055,8 @@ export class TxBuilder
                 const { sourceMap, ...evaluated } = this.evalScript(
                     cek,
                     parseUPLC( script.bytes ),
-                    isV2OrLess ? [ datum!, rdmrData, ctxData ] : [ ctxData ]
+                    isV2OrLess ? [ datum!, rdmrData, ctxData ] : [ ctxData ],
+                    evaluationInfo( rdmr, script.hash.toString() )
                 );
                 evalResults.push({
                     ...evaluated,
@@ -2027,7 +2109,9 @@ function onEvaluationResult(
     /** where the script failed in its source, when a source map describes it */
     failure?: ScriptFailure,
     /** the map that located `failure` (for the failing line, if it holds the sources) */
-    sourceMap?: UPLCSourceMap
+    sourceMap?: UPLCSourceMap,
+    /** the file the failed evaluation was saved to (`saveFailedEvaluations`) */
+    savedTo?: string
 ): boolean
 {
     let _isScriptValid = true;
@@ -2085,6 +2169,7 @@ function onEvaluationResult(
                 `script '${scritHashStr}' consumed with ${txRedeemerTagToString(rdmr.tag)} redeemer ` +
                 `and index '${rdmr.index.toString()}'\n` +
                 ( failure !== undefined ? scriptFailureLines( failure, sourceMap ) : "" ) +
+                ( savedTo !== undefined ? `evaluation saved to ${savedTo} (replay it: pebble debug --eval ${savedTo})\n` : "" ) +
                 `\n` +
                 `called with data arguments:\n${callArgsStr}\n\n` +
                 `failed with \n`+
@@ -2230,6 +2315,27 @@ export function splitStringByByteLength(input: string, maxByteLength: number = 6
  * `failed at <file>:<line>:<column>`, the failing line when the map holds the sources, and the
  * open calls, one per line
  */
+function evaluationInfo( rdmr: TxRedeemer, scriptHash: string ): ScriptEvaluationInfo
+{
+    return {
+        purpose: txRedeemerTagToString( rdmr.tag ).toLowerCase(),
+        index: Number( rdmr.index ),
+        scriptHash
+    };
+}
+
+/** `node:fs`, when running on Node.js (buildooor also runs in browsers) */
+function nodeFs(): { mkdirSync: ( p: string, o: { recursive: boolean } ) => unknown, writeFileSync: ( p: string, data: string ) => void } | undefined
+{
+    try {
+        const req: any = typeof require === "function" ? require : undefined;
+        return req === undefined ? undefined : req( "fs" );
+    }
+    catch {
+        return undefined;
+    }
+}
+
 function scriptFailureLines( failure: ScriptFailure, sourceMap: UPLCSourceMap | undefined ): string
 {
     const lines: string[] = [];
