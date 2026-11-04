@@ -12,6 +12,8 @@
   `validatePhaseTwoVerbose` results a `failure` field (`undefined` without a matching map).
 - A failed script with a matching map is evaluated again on a separate machine; nothing changes
   for scripts that succeed or builders without maps.
+- A script compiled without its traces (Pebble's `removeTraces`) fails with them back in its
+  logs (the error's and `onScriptInvalid`'s), from the map.
 
 ### Saved failed evaluations
 - New `TxBuilder` option `saveFailedEvaluations`: every script that fails is saved (to a

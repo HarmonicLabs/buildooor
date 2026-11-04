@@ -58,6 +58,15 @@ txBuilder.buildSync( args, {
 `onScriptResult` receives it as its last argument for failed scripts, and each result of
 `validatePhaseTwoVerbose` has a `failure` field.
 
+### Scripts compiled without their traces
+
+Pebble's `removeTraces` (on in its production options) compiles a script without its `trace`
+statements and `assert`/`fail` messages, and keeps them in the source map. A failing script with
+such a map gets its traces back: the error's `script execution logs` and the `logs` passed to
+`onScriptInvalid` are what the script compiled with its traces would have logged, in order
+(`assert ... else "missing seller signature"` prints its message again). Successful scripts are
+not evaluated again, so their logs stay those of the script itself.
+
 ## Saving failed evaluations, to debug them
 
 With `saveFailedEvaluations`, every script that fails is saved, so a debugger can run it again,

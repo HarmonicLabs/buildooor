@@ -6,7 +6,7 @@ import { Tx, Value, TxOut, TxRedeemerTag, ScriptType, UTxO, VKeyWitness, Script,
 import { CborString, Cbor, CborArray, CanBeCborString, CborPositiveRational, CborMap, CborUInt } from "@harmoniclabs/cbor";
 import { blake2b_256 } from "@harmoniclabs/crypto";
 import { Data, dataToCborObj, DataConstr, dataToCbor, DataI } from "@harmoniclabs/plutus-data";
-import { Machine, ExBudget, CEKConst, CEKValue, CEKValueObj, CEKError, ScriptFailure, UPLCSourceMap, formatCodeFrame, formatFailureStack, formatSourceLocation, locateFailure, parseSourceMap, SavedEvaluationJson, savedEvaluationToJson } from "@harmoniclabs/plutus-machine";
+import { Machine, ExBudget, CEKConst, CEKValue, CEKValueObj, CEKError, ScriptFailure, UPLCSourceMap, evaluateWithSourceMap, formatCodeFrame, formatFailureStack, formatSourceLocation, parseSourceMap, SavedEvaluationJson, savedEvaluationToJson } from "@harmoniclabs/plutus-machine";
 import { UPLCTerm, UPLCDecoder, Application, UPLCConst, ErrorUPLC, parseUPLC, ConstTyTag, UPLCProgram } from "@harmoniclabs/uplc";
 import { POSIXToSlot, getTxInfos, slotToPOSIX } from "../toOnChain";
 import { ITxBuildArgs, ITxBuildOptions, ITxBuildInput, ITxBuildSyncOptions, txBuildOutToTxOut, normalizeITxBuildArgs, NormalizedITxBuildInput, NormalizedITxBuildArgs } from "../txBuild";
@@ -289,22 +289,28 @@ export class TxBuilder
     /**
      * Where the failed evaluation of `term` (the script with its arguments applied) failed in
      * the source: the first source map that describes the script; `undefined` if none does.
-     * The script runs again on another machine, with the same cost model and the budget that
-     * was left for it, so this builder's machine is left as it was.
+     * When the compiler removed the script's traces (Pebble's `removeTraces`), `logs` has them
+     * back, from the map. The script runs again on another machine, with the same cost model
+     * and the budget that was left for it, so this builder's machine is left as it was.
      */
-    private locateScriptFailure( term: UPLCTerm, program: UPLCProgram, budget: ExBudget ): { failure: ScriptFailure, sourceMap: UPLCSourceMap } | undefined
+    private locateScriptFailure( term: UPLCTerm, program: UPLCProgram, budget: ExBudget ): { failure: ScriptFailure, sourceMap: UPLCSourceMap, logs?: string[] } | undefined
     {
         for( const sourceMap of this.sourceMaps )
         {
             try {
-                const failure = locateFailure({
+                const again = evaluateWithSourceMap({
                     term,
                     map: sourceMap,
                     version: program.version,
                     costModel: this.costModel,
                     budget
                 });
-                if( failure !== undefined ) return { failure, sourceMap };
+                if( !again.mapped || again.failure === undefined ) continue;
+                return {
+                    failure: again.failure,
+                    sourceMap,
+                    ...( ( sourceMap.traces?.length ?? 0 ) > 0 ? { logs: again.logs } : {} )
+                };
             }
             // locating is a courtesy: it never replaces the script's own error
             catch {}

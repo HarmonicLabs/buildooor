@@ -95,6 +95,22 @@ describe("TxBuilder sourceMaps", () => {
         expect( () => build( txBuilder, [ spendFrom( applied, 1, "bb" ) ] ) ).toThrow( /failed at src\/index\.pebble:3:9/ );
     });
 
+    test("traces the compiler removed come back in the logs, from the map", () => {
+        // compiled with Pebble's `removeTraces`: the map keeps `assert ... else "redeemer is 0"`
+        const index = indexProgram( body );
+        const errorIdx = index.terms.findIndex( t => t.tag === 6 /* Error */ );
+        const map: UPLCSourceMap = {
+            ...mapFor( body, 3 ),
+            traces: [ { kind: "assert", at: [ 0, 3, 9, 3, 22 ], message: "redeemer is 0" } ],
+            tracePoints: [ [ errorIdx, 0, 2, -1 ] ],
+        };
+        const logsSeen: string[][] = [];
+        const txBuilder = new TxBuilder( defaultProtocolParameters, defaultMainnetGenesisInfos, { sourceMaps: [ map ] });
+        expect( () => build( txBuilder, [ spendFrom( script, 0, "bb" ) ] ) ).toThrow( /script execution logs: \[redeemer is 0\]/ );
+        build( txBuilder, [ spendFrom( script, 0, "bb" ) ], ( _rdmr, logs ) => logsSeen.push( logs ) );
+        expect( logsSeen ).toEqual([ [ "redeemer is 0" ] ]);
+    });
+
     test("without a matching map the error is as before", () => {
         const other = parseUPLCText( "(lam d (lam r (lam c (error))))" );
         for( const options of [ {}, { sourceMaps: [ mapFor( other, 3 ) ] } ] )
