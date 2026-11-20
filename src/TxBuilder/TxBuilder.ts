@@ -111,6 +111,15 @@ export function applyExUnitsMargin( budget: ExBudget, margin: number ): ExBudget
     });
 }
 
+/** the major protocol version the parameters name, if they name one */
+function protocolMajorOf( protocolParameters: unknown ): number | undefined
+{
+    const v: any = ( protocolParameters as any )?.protocolVersion;
+    const major = Array.isArray( v ) ? v[0] : v?.major;
+    const n = Number( major );
+    return Number.isFinite( n ) && n > 0 ? n : undefined;
+}
+
 export class TxBuilder
 {
     readonly protocolParamters!: ValidatedTxBuilderProtocolParams
@@ -190,7 +199,10 @@ export class TxBuilder
             defaultV3Costs;
 
         this.costModel = { ...costs };
-        this.cek = new Machine({ ...costs }, pp.maxTxExecutionUnits );
+        // The numbers are the cost model's; the functions they go into are the protocol version's
+        // (at version 11 `divideInteger` and `modInteger` stopped costing a constant when their first
+        // argument is the smaller one). Parameters that name no version get the latest the machine knows.
+        this.cek = new Machine({ ...costs }, pp.maxTxExecutionUnits, { majorProtocolVersion: protocolMajorOf( protocolParamters ) } );
     }
 
     /**
@@ -324,10 +336,8 @@ export class TxBuilder
      */
     private isPreConway(): boolean
     {
-        const v: any = ( this.protocolParamters as any )?.protocolVersion;
-        const major = Array.isArray( v ) ? v[0] : v?.major;
-        const n = Number( major );
-        return Number.isFinite( n ) && n > 0 && n < 9;
+        const n = protocolMajorOf( this.protocolParamters );
+        return n !== undefined && n < 9;
     }
 
     resetMachine(): void
@@ -534,6 +544,32 @@ export class TxBuilder
                 : totInputValue,
             balancedRequiredOutputValue: totRegistrationDeposit > BigInt( 0 )
                 ? Value.add( requiredOutputValue, Value.lovelaces( totRegistrationDeposit ) )
+                : requiredOutputValue
+        };
+    }
+
+    /**
+     * the consumed side of the ledger's balance with the rewards withdrawn, the produced
+     * side with the treasury donation (see `_initBuild`)
+     */
+    private balanceWithdrawalsAndDonation(
+        withdrawals: NormalizedITxBuildArgs["withdrawals"],
+        paymentToTreasury: CanBeUInteger | undefined,
+        totInputValue: Value,
+        requiredOutputValue: Value
+    ): { balancedTotInputValue: Value, balancedRequiredOutputValue: Value }
+    {
+        let totWithdrawn = BigInt( 0 );
+        for( const { withdrawal } of ( withdrawals ?? [] ) ) totWithdrawn += forceBigUInt( withdrawal.amount );
+
+        const donation = paymentToTreasury === undefined ? BigInt( 0 ) : forceBigUInt( paymentToTreasury );
+
+        return {
+            balancedTotInputValue: totWithdrawn > BigInt( 0 )
+                ? Value.add( totInputValue, Value.lovelaces( totWithdrawn ) )
+                : totInputValue,
+            balancedRequiredOutputValue: donation > BigInt( 0 )
+                ? Value.add( requiredOutputValue, Value.lovelaces( donation ) )
                 : requiredOutputValue
         };
     }
@@ -1850,12 +1886,20 @@ export class TxBuilder
                 inputs: _inputs,
                 outputs: dummyOuts,
                 fee: dummyFee,
-                mint: _mint,
-                certs: _certs,
-                withdrawals: _wits,
+                // A field that would be empty is left out: Conway's body has no empty
+                // mint, certificates, withdrawals or required signers (each is a
+                // non-empty set or map), and a node refuses a transaction that
+                // writes one — as not well formed, or as one of an earlier era.
+                mint: Array.isArray( mints ) && mints.length > 0 ? _mint : undef,
+                certs: Array.isArray( _certs ) && _certs.length > 0 ? _certs : undef,
+                withdrawals: Array.isArray( _wits ) && _wits.length > 0 ? _wits : undef,
                 refInputs: refIns.length === 0 ? undef : refIns.map( refIn => refIn instanceof TxIn ? refIn : new TxIn( refIn ) ),
                 // protocolUpdate: protocolUpdateProposal,
-                requiredSigners,
+                // The ledger holds the required signers as a set, and hands a script
+                // its signatories in that set's order — ascending — whatever order the
+                // body lists them in. They are written that way, each once, so that
+                // what a script is evaluated with here is what it gets on a node.
+                requiredSigners: sortedSigners( requiredSigners ),
                 collateralInputs: collaterals,
                 collateralReturn:
                     collateralReturn === undef ? 
@@ -1890,8 +1934,19 @@ export class TxBuilder
         // and de-registration refunds on the consumed side of value
         // conservation; auto-change must mirror that or phase-1 rejects
         // with valueNotConservedUTxO.
-        const { balancedTotInputValue, balancedRequiredOutputValue } =
+        const { balancedTotInputValue: inputsAndRefunds, balancedRequiredOutputValue: outputsAndDeposits } =
             this.balanceCertDeposits( certificates, totInputValue, requiredOutputValue );
+
+        // The rest of the ledger's value conservation (Conway `consumed == produced`):
+        //
+        //     inputs + mint + refunds + WITHDRAWALS == outputs + fee + deposits + TREASURY DONATION
+        //
+        // Rewards withdrawn are consumed, a donation is produced. Left out, the change
+        // was short by what was withdrawn and too big by what was donated, and phase-1
+        // rejected either transaction with valueNotConservedUTxO. (A withdrawal of zero,
+        // the usual way to run a script, changes nothing.)
+        const { balancedTotInputValue, balancedRequiredOutputValue } =
+            this.balanceWithdrawalsAndDonation( withdrawals, paymentToTreasury, inputsAndRefunds, outputsAndDeposits );
 
         const txOuts: TxOut[] = new Array( outs.length + 1 );
         outs.forEach( (txO,i) => txOuts[i] = this.addMinLovelacesIfMissing( txO ) );
@@ -2353,4 +2408,12 @@ function scriptFailureLines( failure: ScriptFailure, sourceMap: UPLCSourceMap | 
     }
     lines.push( ...formatFailureStack( failure ).map( l => "    " + l ) );
     return lines.map( l => l + "\n" ).join( "" );
+}
+
+/** the required signers as the ledger keeps them: a set, in ascending order of the key hash; none if there are none */
+function sortedSigners<H extends { toBuffer(): Uint8Array }>( signers: H[] | undefined ): H[] | undefined
+{
+    if( !Array.isArray( signers ) || signers.length === 0 ) return undefined;
+    const sorted = signers.slice().sort( ( a, b ) => lexCompare( a.toBuffer(), b.toBuffer() ) );
+    return sorted.filter( ( s, i ) => i === 0 || lexCompare( sorted[ i - 1 ].toBuffer(), s.toBuffer() ) !== 0 );
 }

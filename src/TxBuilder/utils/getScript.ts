@@ -1,5 +1,5 @@
-import { Certificate, Credential, CertPoolRetirement, CertRegistrationDeposit, CertStakeDelegation, CertStakeDeRegistration, CertStakeRegistration, CertStakeRegistrationDeleg, CertStakeVoteDeleg, CertStakeVoteRegistrationDeleg, CertUnRegistrationDeposit, CertVoteDeleg, CertVoteRegistrationDeleg, CredentialType, Hash28, Script, Tx, CertAuthCommitteeHot, CertRegistrationDrep, CertUnRegistrationDrep, CertUpdateDrep, ScriptType } from "@harmoniclabs/cardano-ledger-ts";
-import { Data, isData } from "@harmoniclabs/plutus-data";
+import { Certificate, Credential, CertPoolRetirement, CertRegistrationDeposit, CertStakeDelegation, CertStakeDeRegistration, CertStakeRegistration, CertStakeRegistrationDeleg, CertStakeVoteDeleg, CertStakeVoteRegistrationDeleg, CertUnRegistrationDeposit, CertVoteDeleg, CertVoteRegistrationDeleg, CredentialType, Hash28, Script, Tx, CertAuthCommitteeHot, CertRegistrationDrep, CertUnRegistrationDrep, CertUpdateDrep, ScriptType, Hash32 } from "@harmoniclabs/cardano-ledger-ts";
+import { Data, hashData, isData } from "@harmoniclabs/plutus-data";
 import { lexCompare, uint8ArrayEq } from "@harmoniclabs/uint8array-utils";
 
 function getScriptByHash( tx: Tx, hash: Uint8Array | undefined ): Script<ScriptType> | undefined
@@ -39,8 +39,21 @@ export function getSpendingScript( tx: Tx, index: number ): { script: Script, da
     const script = getScriptByHash( tx, scriptHash );
     if( !script ) return undefined;
 
-    if( isData( scriptInput.resolved.datum ) ) return { script, datum: scriptInput.resolved.datum };
-    
+    const held = scriptInput.resolved.datum;
+    if( isData( held ) ) return { script, datum: held };
+
+    // The output holds the HASH of its datum: the transaction carries the datum
+    // among its witnesses, and that is where a node finds it. Left `undefined`
+    // here, a PlutusV3 script was shown no datum at all when a built
+    // transaction was validated again (`validatePhaseTwo`), though `build` had
+    // just run it with the datum it was given.
+    if( held instanceof Hash32 )
+    {
+        const wanted = held.toBuffer();
+        const datum = ( tx.witnesses.datums ?? [] ).find( d => uint8ArrayEq( wanted, hashData( d ) ) );
+        return { script, datum };
+    }
+
     return { script, datum: undefined };
 }
 

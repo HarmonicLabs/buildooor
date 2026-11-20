@@ -23,9 +23,67 @@
   evaluation. See `docs/SOURCE_MAPS.md`.
 
 ### Fixes
+- **Division is costed as the network's protocol version costs it** (`@harmoniclabs/plutus-machine`
+  3.1.0 as built from its checkout). From protocol version 11 a node charges `divideInteger` and
+  `modInteger` the quadratic of the larger and the smaller size where it charged a constant for a
+  first argument of fewer words; the machine kept the constant, so a transaction whose script
+  reduces a small number modulo a large one declared 55,376 steps too few for each such call and
+  was refused as over its budget. The builder now tells its machine the version its protocol
+  parameters name (`protocolVersion`; the latest the machine knows, 11, when they name none), and
+  its budgets are again the ledger's own, to the unit
+  (`cardano-cli conway transaction calculate-plutus-script-cost online`).
+- **The BLS builtins `compress`, `uncompress` and `hashToGroup` have Plutus' numbers**
+  (`@harmoniclabs/uplc` 2.0.8, required now). uplc had them in the order Plutus declares them
+  (hashToGroup 58, compress 59, uncompress 60; 65, 66, 67 for G2) and Plutus encodes them compress,
+  uncompress, hashToGroup. The machine reads the same enum, so a script written with the wrong
+  numbers evaluated here as its source says and ran other builtins on a node: the builder gave
+  a budget to, and accepted, a transaction the node refused ("failed unexpectedly"). A script
+  that uses one of the six and was serialised with an earlier uplc must be compiled again.
+- **Required signers are a set.** The ledger keeps them as a set and hands a script its
+  signatories in ascending order, each once, whatever order the body lists them in
+  (`txInfoSignatories` is `Set.toList`). The builder evaluated scripts with the caller's order,
+  so a script that searches the list was measured with another budget than a node's: a few
+  thousand steps too few when its key sorted last, and the transaction was refused on chain for
+  overspending. The body and the script context both have them in ascending order now
+  (`TxBuilder`, `getTxInfos`; test `TxBuilder.build.signers_and_empties.test.ts`).
+- **Ed25519 verification answers as a node does.** `@harmoniclabs/crypto` up to 0.3.1 threw
+  ("point isn't on curve") on a signature whose first half is no point of the curve; a node
+  (libsodium, `verifyEd25519Signature_V2`) answers `False`, and fails only on a wrong length. So
+  the machine failed a script that a node runs to the end, and `verifyEd25519Signature_sync`
+  crashed off-chain code on bytes anyone can put on L1. This package requires
+  `@harmoniclabs/crypto` ^0.3.2, which has the node's answers (test
+  `crypto.ed25519.node_semantics.test.ts`; 0.3.2 is not published yet: the installed copy is the
+  checkout's build).
+- **A field that would be empty is not written.** `mints: []`, `certificates: []`,
+  `withdrawals: []` and `requiredSigners: []` put an empty field in the body: Conway's body has
+  none (each is a non-empty set or map), and a node refused the transaction — a mint of nothing
+  (`09 00`) as not well formed, an empty withdrawals map (`05 a0`) as a transaction of an earlier
+  era. They are left out (same test).
+- **An input whose datum is given by hash is validated with its datum.** `validatePhaseTwo`
+  (and `validatePhaseTwoVerbose`) took the datum of a spent output only when it was inline: for
+  an output holding a datum HASH a PlutusV3 script was shown no datum, so a transaction `build`
+  had just accepted failed when it was validated again. The datum is now found among the
+  transaction's witnesses by its hash, as a node finds it (`getSpendingScript`; test
+  `TxBuilder.datumHash.test.ts`). Needs `@harmoniclabs/cardano-ledger-ts` with `Hash32.clone`
+  returning a `Hash32`: before it, an output with a datum hash could not be built at all
+  ("invalid 'datum' field", from `TxOut.clone`).
+- ⚠ Requires `@harmoniclabs/uplc` 2.0.7. With 2.0.6 a script holding an integer constant from
+  2^31 up to 2^53 was written back with ANOTHER constant whenever it was serialised again —
+  after applying a parameter, for one — so what went on chain was not the script that was
+  compiled: `amount >= 10000000000` became `amount >= 1410065408`, silently. Scripts with no
+  such constant are unaffected; one that has any should be built again and its hash compared.
+- Requires `@harmoniclabs/cbor` 2.0.2: with 2.0.1 every integer above 2^64 in a datum or a
+  redeemer (a field element, say) was encoded right but dumped to the console with a warning
+  ("big positive int encountered but `bigNumEncoding` is not set"), each time it was encoded.
 - `validatePhaseTwoVerbose` resets the machine first: it evaluated with whatever budget and
   logs the previous build had left.
 - The script failure message spells "redeemer".
+- The change output balances the whole of the ledger's value conservation. Rewards withdrawn
+  (`withdrawals` with a non-zero amount) and a treasury donation (`paymentToTreasury`) were left
+  out: the change was short by what was withdrawn and too big by what was donated, and the
+  ledger refused either transaction with `ValueNotConservedUTxO`. A withdrawal of zero, the
+  usual way to run a script, was never affected. A donation the inputs cannot pay for is
+  refused when building.
 
 ### Dependencies
 - `@harmoniclabs/plutus-machine` ^3.1.0.
