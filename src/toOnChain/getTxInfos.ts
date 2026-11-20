@@ -59,7 +59,12 @@ export function getTxInfos(
     const mintDataNoLovelaces = new DataMap( mintData.map.slice( 1 ) );
 
     const intervalData = getTxIntervalData( tx.validityIntervalStart, tx.ttl, genesisInfos, options?.upperBoundClosed === true );
-    const sigsData = new DataList( tx.requiredSigners?.map( sig => sig.toData() ) ?? [] );
+    // the ledger keeps the required signers as a set: a script sees them in ascending order, each once,
+    // whatever order the transaction body lists them in (`txInfoSignatories` is `Set.toList`)
+    const sigs = ( tx.requiredSigners ?? [] ).slice().sort( ( a, b ) => lexCompare( a.toBuffer(), b.toBuffer() ) );
+    const sigsData = new DataList(
+        sigs.filter( ( sig, i ) => i === 0 || lexCompare( sigs[ i - 1 ].toBuffer(), sig.toBuffer() ) !== 0 ).map( sig => sig.toData() )
+    );
     const datumsData = new DataMap(
             witnesses.datums
             ?.map( dat => 
