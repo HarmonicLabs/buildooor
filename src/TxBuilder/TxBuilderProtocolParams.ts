@@ -1,4 +1,4 @@
-import { Coin, defaultProtocolParameters } from "@harmoniclabs/cardano-ledger-ts";
+import { Coin, ProtocolParameters, defaultProtocolParameters } from "@harmoniclabs/cardano-ledger-ts";
 import { CanBeUInteger, canBeUInteger } from "../utils/ints";
 import { CborPositiveRational } from "@harmoniclabs/cbor";
 import { ExBudget, ExBudgetJson } from "@harmoniclabs/plutus-machine";
@@ -49,6 +49,8 @@ export interface TxBuilderProtocolParams {
     maxCollateralInputs: CanBeUInteger,
     collateralPercentage: CanBeUInteger,
     minfeeRefScriptCostPerByte: Rational
+
+    protocolVersion?: ProtocolParameters["protocolVersion"]
 
     stakeAddressDeposit?: CanBeUInteger,
     drepDeposit?: CanBeUInteger,
