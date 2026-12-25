@@ -138,6 +138,7 @@ export class TxBuilder
     private costModel: ConstructorParameters<typeof Machine>[0];
     private pp: ValidatedTxBuilderProtocolParams;
     private sourceMaps: UPLCSourceMap[];
+    private protocolMajor: number | undefined;
 
     constructor(
         protocolParamters?: Readonly<TxBuilderProtocolParams>,
@@ -185,6 +186,7 @@ export class TxBuilder
 
         const pp = completeTxBuilderProtocolParams( protocolParamters );
         this.pp = pp;
+        this.protocolMajor = protocolMajorOf( protocolParamters );
         
         defineReadOnlyProperty(
             this,
@@ -202,7 +204,7 @@ export class TxBuilder
         // The numbers are the cost model's; the functions they go into are the protocol version's
         // (at version 11 `divideInteger` and `modInteger` stopped costing a constant when their first
         // argument is the smaller one). Parameters that name no version get the latest the machine knows.
-        this.cek = new Machine({ ...costs }, pp.maxTxExecutionUnits, { majorProtocolVersion: protocolMajorOf( protocolParamters ) } );
+        this.cek = new Machine({ ...costs }, pp.maxTxExecutionUnits, { majorProtocolVersion: this.protocolMajor } );
     }
 
     /**
@@ -336,8 +338,18 @@ export class TxBuilder
      */
     private isPreConway(): boolean
     {
-        const n = protocolMajorOf( this.protocolParamters );
-        return n !== undefined && n < 9;
+        return this.protocolMajor !== undefined && this.protocolMajor < 9;
+    }
+
+    /**
+     * From Dijkstra (protocol major 12) a transaction with Plutus V1-V3 scripts
+     * accepts a withdrawal of exactly zero no matter the reward account's balance.
+     * A script withdrawal that names an amount can be invalidated by a direct
+     * deposit into the same reward account, so script withdrawals default to zero.
+     */
+    private isDijkstraOrLater(): boolean
+    {
+        return this.protocolMajor !== undefined && this.protocolMajor >= 12;
     }
 
     resetMachine(): void
@@ -1240,6 +1252,19 @@ export class TxBuilder
 
         const undef: undefined = void 0;
 
+        // Dijkstra (12+) accepts a zero withdrawal even when the account holds a balance;
+        // a nonzero withdrawal must still equal that balance exactly and can be invalidated
+        // by a direct deposit. Rewrite script withdrawals (the withdraw-0 trick) to zero.
+        const effectiveWithdrawals: NormalizedITxBuildArgs["withdrawals"] =
+            this.isDijkstraOrLater() && Array.isArray( withdrawals ) ?
+                withdrawals.map( entry =>
+                    entry.script === undefined ? entry : {
+                        ...entry,
+                        withdrawal: { ...entry.withdrawal, amount: BigInt( 0 ) }
+                    }
+                ) :
+                withdrawals;
+
         // filter inputs so that are unique
         inputs = inputs.reduce((accum, input) => {
             const samePresent = accum.some(({ utxo: accumUtxo }) => eqUTxOByRef( accumUtxo, input.utxo ) );
@@ -1661,7 +1686,7 @@ export class TxBuilder
             return cert;
         })
 
-        const _wits = withdrawals
+        const _wits = effectiveWithdrawals
         ?.sort( ({ withdrawal: fst }, { withdrawal: snd }) =>
             lexCompare(
                 fst.rewardAccount instanceof Hash28 ?
@@ -1952,7 +1977,7 @@ export class TxBuilder
         // rejected either transaction with valueNotConservedUTxO. (A withdrawal of zero,
         // the usual way to run a script, changes nothing.)
         const { balancedTotInputValue, balancedRequiredOutputValue } =
-            this.balanceWithdrawalsAndDonation( withdrawals, paymentToTreasury, inputsAndRefunds, outputsAndDeposits );
+            this.balanceWithdrawalsAndDonation( effectiveWithdrawals, paymentToTreasury, inputsAndRefunds, outputsAndDeposits );
 
         const txOuts: TxOut[] = new Array( outs.length + 1 );
         outs.forEach( (txO,i) => txOuts[i] = this.addMinLovelacesIfMissing( txO ) );
