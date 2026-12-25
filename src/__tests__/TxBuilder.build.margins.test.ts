@@ -2,6 +2,7 @@ import { Address, Hash28, Script, ScriptType, UTxO, Value, defaultProtocolParame
 import { DataI } from "@harmoniclabs/plutus-data";
 import { fromAscii, fromHex } from "@harmoniclabs/uint8array-utils";
 import { TxBuilder, applyMargin, defaultMainnetGenesisInfos } from "..";
+import { estimateMaxSignersNeeded } from "../TxBuilder/utils";
 
 describe("TxBuilder options: fee and execution-unit margins", () => {
 
@@ -37,10 +38,10 @@ describe("TxBuilder options: fee and execution-unit margins", () => {
 
     test("no options: same as before, options default to 1", () => {
         const b = new TxBuilder( defaultProtocolParameters, defaultMainnetGenesisInfos );
-        expect( b.options ).toEqual({ feeMargin: 1, exUnitsMargin: 1, sourceMaps: [] });
+        expect( b.options ).toEqual({ feeMargin: 1, exUnitsMargin: 1, assumedVkeyWitnessBytes: 104, sourceMaps: [] });
         // invalid values are ignored
         const c = new TxBuilder( defaultProtocolParameters, defaultMainnetGenesisInfos, { feeMargin: 0.5, exUnitsMargin: NaN } );
-        expect( c.options ).toEqual({ feeMargin: 1, exUnitsMargin: 1, sourceMaps: [] });
+        expect( c.options ).toEqual({ feeMargin: 1, exUnitsMargin: 1, assumedVkeyWitnessBytes: 104, sourceMaps: [] });
     });
 
     test("exUnitsMargin scales the declared units and the fee pays for them", () => {
@@ -68,5 +69,14 @@ describe("TxBuilder options: fee and execution-unit margins", () => {
         expect( b2.calcMinFee( tx ) ).toBe( applyMargin( b1.calcMinFee( tx ), 1.25 ) );
         // an explicit minimum still wins when it is higher
         expect( b2.calcMinFee( tx, 100_000_000 ) ).toBe( BigInt( 100_000_000 ) );
+    });
+
+    test("assumedVkeyWitnessBytes charges the real witness size (PQ pair)", () => {
+        const base = new TxBuilder( defaultProtocolParameters, defaultMainnetGenesisInfos );
+        const pq = new TxBuilder( defaultProtocolParameters, defaultMainnetGenesisInfos, { assumedVkeyWitnessBytes: 3753 } );
+        const tx = build();
+        const perByte = BigInt( defaultProtocolParameters.txFeePerByte );
+        const n = BigInt( estimateMaxSignersNeeded( tx ) );
+        expect( pq.calcMinFee( tx ) - base.calcMinFee( tx ) ).toBe( perByte * BigInt( 3753 - 104 ) * n );
     });
 });

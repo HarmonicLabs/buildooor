@@ -58,6 +58,13 @@ export interface TxBuilderOptions {
      */
     feeMargin?: number
     /**
+     * Bytes one expected vkey witness adds to the tx CBOR (map entry + set tag +
+     * array + key/signature objects). Default 104 for an ed25519 pair. On PQ
+     * networks set it to the CIP-0206 pair size (ML-DSA-44 object pair: 3753)
+     * so calcMinFee charges the real witnesses.
+     */
+    assumedVkeyWitnessBytes?: number
+    /**
      * Multiplies the execution units each redeemer declares. Local evaluation can differ
      * slightly from the node's; declaring exactly the measured budget then fails with
      * "overspending the budget". The script fee is computed from the declared units, so the
@@ -148,12 +155,17 @@ export class TxBuilder
     {
         // parsed once: an invalid map fails here, not in the middle of a build
         this.sourceMaps = ( options?.sourceMaps ?? [] ).map( m => parseSourceMap( m ) );
+        const assumedVkeyWitnessBytes =
+            Number.isInteger( options?.assumedVkeyWitnessBytes ) &&
+            ( options!.assumedVkeyWitnessBytes! ) >= 0 ?
+            ( options!.assumedVkeyWitnessBytes! ) : 104;
         defineReadOnlyProperty(
             this,
             "options",
             Object.freeze({
                 feeMargin: normalizeMargin( options?.feeMargin ),
                 exUnitsMargin: normalizeMargin( options?.exUnitsMargin ),
+                assumedVkeyWitnessBytes,
                 sourceMaps: Object.freeze( this.sourceMaps.slice() ) as UPLCSourceMap[],
                 saveFailedEvaluations: options?.saveFailedEvaluations as any
             })
@@ -415,11 +427,11 @@ export class TxBuilder
         const minFee = this.calcLinearFee( tx ) +
             minRefScriptFee +
             // consider also vkeys witnesses to be added
-            // each vkey witness has fixed size of 102 cbor bytes
-            // (1 bytes cbor array tag (length 2)) + (34 cbor bytes of length 32) + (67 cbor bytes of length 64)
-            // for a fixed length of 102
+            // each classical vkey witness has a fixed size of ~104 cbor bytes
+            // (map key + set tag + array tag + 34 bytes of length 32 vkey + 67 bytes of length 64 signature);
+            // on PQ networks `assumedVkeyWitnessBytes` carries the CIP-0206 pair size instead.
             // we also add 2 for possible unwanted encoding
-            BigInt( 104 ) * nVkeyWits * minFeeMultiplier +
+            BigInt( this.options.assumedVkeyWitnessBytes ) * nVkeyWits * minFeeMultiplier +
             // we add some more bytes for the array tag
             BigInt( nVkeyWits < 24 ? 1 : (nVkeyWits < 256 ? 2 : 4) ) * minFeeMultiplier;
 
