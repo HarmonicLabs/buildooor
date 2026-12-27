@@ -1,9 +1,11 @@
 import {
-    Address, Credential, Hash28, StakeAddress, UTxO, Value,
+    Address, Credential, Hash28, Script, ScriptType, StakeAddress, UTxO, Value,
     defaultProtocolParameters,
     certificateFromCertificateLike,
     CertificateType
 } from "@harmoniclabs/cardano-ledger-ts";
+import { DataI } from "@harmoniclabs/plutus-data";
+import { UPLCEncoder, UPLCProgram, parseUPLCText } from "@harmoniclabs/uplc";
 import { TxBuilder, defaultMainnetGenesisInfos } from "..";
 
 // The ledger's value conservation (Conway, `consumed == produced`):
@@ -191,5 +193,57 @@ describe("withdrawn rewards balancing", () => {
         expect( tx.body.outputs[ 0 ].value.lovelaces ).toBe(
             BigInt( inputLovelaces ) + withdrawn - tx.body.fee - donation
         );
+    });
+});
+
+// From Dijkstra (protocol 12) a Plutus V1-V3 transaction accepts a withdrawal of exactly 0
+// whatever the reward account holds. A nonzero withdrawal must drain the account exactly and
+// can be invalidated by a direct deposit, so script withdrawals are written as zero.
+describe( "script withdrawals after Dijkstra", () => {
+
+    const addr0 = Address.fromString(
+        "addr_test1qzq55vqf303tduqa0f6r4rmamt2lxw5c98yp5rcyekl6aupgrkxchwfa7uzxtc4sssn4hdp8pdhpe0gvnl3tec8yzjsq5enqa4"
+    );
+    const withdrawalScript = new Script(
+        ScriptType.PlutusV2,
+        UPLCEncoder.compile(
+            new UPLCProgram(
+                [1,0,0],
+                parseUPLCText( "(lam a (lam b (con unit)))" )
+            )
+        )
+    );
+    const rewardAccount = new StakeAddress({
+        network: "testnet",
+        credentials: withdrawalScript.hash as any,
+        type: "script"
+    } as any);
+    const utxoFor = ( lovelace: number, id: string ): UTxO => new UTxO({
+        utxoRef: { id, index: 0 },
+        resolved: { address: addr0, value: Value.lovelaces( lovelace ) }
+    });
+    const buildWith = ( major: number ) => new TxBuilder(
+        { ...defaultProtocolParameters, protocolVersion: { major, minor: 0 } },
+        defaultMainnetGenesisInfos
+    ).buildSync({
+        inputs: [{ utxo: utxoFor( 30_000_000, "ab".repeat( 32 ) ) }],
+        collaterals: [ utxoFor( 5_000_000, "cd".repeat( 32 ) ) ],
+        changeAddress: addr0,
+        withdrawals: [{
+            withdrawal: { rewardAccount, amount: 5_000_000n },
+            script: { inline: withdrawalScript, redeemer: new DataI( 0 ) }
+        }]
+    });
+
+    test( "protocol 11 keeps the requested withdrawal amount", () => {
+        const tx = buildWith( 11 );
+        expect( tx.body.withdrawals!.map[ 0 ].amount ).toBe( 5_000_000n );
+        expect( tx.body.outputs[ 0 ].value.lovelaces ).toBe( 30_000_000n + 5_000_000n - tx.body.fee );
+    });
+
+    test( "protocol 12 writes a literal zero and balances without the reward", () => {
+        const tx = buildWith( 12 );
+        expect( tx.body.withdrawals!.map[ 0 ].amount ).toBe( 0n );
+        expect( tx.body.outputs[ 0 ].value.lovelaces ).toBe( 30_000_000n - tx.body.fee );
     });
 });
