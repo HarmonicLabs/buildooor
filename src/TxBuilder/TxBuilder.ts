@@ -2298,9 +2298,11 @@ function onEvaluationResult(
     return _isScriptValid;
 };
 
-function findWitnessKey( map: CborMap, n: number ): CborArray | undefined
+function findWitnessKey( map: CborMap, n: number ): CborArray | CborMap | undefined
 {
     const res = map.map.find(({ k }) => k instanceof CborUInt && Number( k.num ) === n )?.v as any;
+    // redeemers written as a map, the only form from protocol version 12
+    if( res instanceof CborMap ) return res.map.length === 0 ? undefined : res;
     if(!( res instanceof CborArray )) return undefined;
     if( res.array.length === 0 ) return undefined;
     return res;
